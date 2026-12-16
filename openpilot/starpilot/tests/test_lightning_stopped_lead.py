@@ -2,8 +2,9 @@ import pytest
 from opendbc.car import gen_empty_fingerprint
 from opendbc.car.ford.interface import CarInterface
 from opendbc.car.ford.values import CAR
-from openpilot.starpilot.car.ford.stopped_lead import (HANDOVER_APPLY_JERK, HANDOVER_GAP, HANDOVER_MAX_DECEL, HANDOVER_MIN_DECEL,
-                                                       HANDOVER_RELEASE_JERK, HANDOVER_SPEED, HOLD_MARGIN, HOLD_RELEASE_LEAD_SPEED,
+from openpilot.starpilot.car.ford.stopped_lead import (HANDOVER_APPLY_JERK, HANDOVER_GAP, HANDOVER_HOLD_SPEED, HANDOVER_MAX_DECEL,
+                                                       HANDOVER_MIN_DECEL, HANDOVER_RELEASE_JERK, HANDOVER_SPEED, HOLD_MARGIN,
+                                                       HOLD_RELEASE_LEAD_SPEED,
                                                        NUDGE_GAP, NUDGE_MAX_SPEED, NUDGE_MIN_BRAKE, NUDGE_WINDOW_NS, SOURCES,
                                                        RollingStoppedLead, StandstillStoppedLead, owner_for)
 from openpilot.starpilot.tests.test_ford_release_long_preferences import StopApproachFrame, stopped_sample
@@ -125,7 +126,7 @@ def test_lightning_keeps_the_rolling_approach_cap():
 PLAN_DT = .05
 
 
-def roll_to_stop(owner_cls=StandstillStoppedLead, speed=HANDOVER_SPEED, d_rel=6.1, target=-1.28, v_lead=0., change=None):
+def roll_to_stop(owner_cls=StandstillStoppedLead, speed=HANDOVER_SPEED, d_rel=8.4, target=-1.28, v_lead=0., change=None, trace=None):
   owner, sm = owner_cls(STOP_DISTANCE), StopApproachFrame()
   lead = sm['radarState'].leadOne
   lead.vLead = v_lead
@@ -141,30 +142,46 @@ def roll_to_stop(owner_cls=StandstillStoppedLead, speed=HANDOVER_SPEED, d_rel=6.
     out, stopping = stopped_sample(owner, sm, now_ns=now, target=target)
     assert not stopping
     outs.append(out)
+    if trace is not None:
+      trace.append(speed)
     speed = max(speed + out * PLAN_DT, 0.)
     travelled += speed * PLAN_DT
   return outs, d_rel - travelled - speed ** 2 / (2 * -outs[-1])
 
 
+def held(outs, speeds):
+  band = [out for out, speed in zip(outs, speeds, strict=True) if speed <= HANDOVER_HOLD_SPEED]
+  return band and all(b <= a + 1e-9 for a, b in zip(band, band[1:], strict=False))
+
+
 def test_firm_lead_stop_holds_one_decel_through_the_friction_handover():
-  outs, gap = roll_to_stop()
+  speeds = []
+  outs, gap = roll_to_stop(trace=speeds)
   steps = [b - a for a, b in zip(outs, outs[1:], strict=False)]
   assert all(-HANDOVER_APPLY_JERK * PLAN_DT - 1e-9 <= step <= HANDOVER_RELEASE_JERK * PLAN_DT + 1e-9 for step in steps)
-  settled = outs.index(min(outs[1:], key=lambda out: abs(out + 1.)))
-  assert all(b <= a + 1e-9 for a, b in zip(outs[settled:], outs[settled + 1:], strict=False))
-  assert -HANDOVER_MAX_DECEL <= min(outs) and max(outs[settled:]) <= -HANDOVER_MIN_DECEL
+  assert held(outs, speeds)
+  assert -HANDOVER_MAX_DECEL <= min(outs) and max(outs[1:]) <= -HANDOVER_MIN_DECEL
   assert gap == pytest.approx(HANDOVER_GAP, abs=.3)
 
 
-def test_moderate_planner_stop_settles_on_the_minimum_decel():
-  outs, gap = roll_to_stop(d_rel=8.6, target=-.85)
-  assert outs[-1] == pytest.approx(-HANDOVER_MIN_DECEL, abs=.02)
+def test_moderate_planner_stop_eases_before_friction_then_holds():
+  speeds = []
+  outs, gap = roll_to_stop(d_rel=11.5, target=-.85, trace=speeds)
+  assert held(outs, speeds)
+  assert max(outs) > -.85 + .1
   assert HANDOVER_GAP - .5 < gap < HANDOVER_GAP + 1.
+
+
+def test_a_late_firm_planner_stop_is_held_not_eased():
+  speeds = []
+  outs, gap = roll_to_stop(speed=HANDOVER_HOLD_SPEED - .2, d_rel=8.4, trace=speeds)
+  assert held(outs, speeds) and outs[0] == -1.28
+  assert gap > HANDOVER_GAP
 
 
 @pytest.mark.parametrize('case', ['gentle', 'fast', 'close', 'moving', 'far', 'emergency', 'mache'])
 def test_handover_leaves_the_planner_alone_outside_a_firm_stopped_lead_stop(case):
-  kwargs = {'gentle': {'d_rel': 9.2, 'target': -.59}, 'fast': {'speed': HANDOVER_SPEED + .1, 'target': -.3},
+  kwargs = {'gentle': {'speed': 2., 'd_rel': 11., 'target': -.59}, 'fast': {'speed': HANDOVER_SPEED + .1, 'target': -.3},
             'close': {'d_rel': HANDOVER_GAP + 1.}, 'moving': {'v_lead': .9},
             'far': {'d_rel': STOP_DISTANCE + HOLD_MARGIN + 1., 'target': -.9},
             'emergency': {'target': -2.5}, 'mache': {'owner_cls': RollingStoppedLead}}[case]

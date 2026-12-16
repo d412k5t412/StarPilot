@@ -22,8 +22,9 @@ NUDGE_MAX_SPEED = 3.
 NUDGE_GAP = 2.5
 NUDGE_MARGIN = 1.25
 NUDGE_MIN_BRAKE = .3
-# Lightning regen hands a stop to the friction brakes below ~4 mph; the planner easing off there made them bite, let go and re-bite
-HANDOVER_SPEED = 1.8
+# Lightning friction blends in from ~2.3 m/s until regen ends at 0.8-1.3; easing in that band re-bites
+HANDOVER_SPEED = 2.8
+HANDOVER_HOLD_SPEED = 2.4
 # radar dRel where planner lead stops ended on drive 167
 HANDOVER_GAP = 4.5
 HANDOVER_MIN_GAP = 3.
@@ -177,7 +178,8 @@ class StandstillStoppedLead(RollingStoppedLead):
       return None
     remaining -= speed * dt
     desired = min(desired, -min(speed ** 2 / (2 * max(remaining, .3)), HANDOVER_MAX_DECEL))
-    out = min(max(desired, out - HANDOVER_APPLY_JERK * dt), out + HANDOVER_RELEASE_JERK * dt)
+    release = HANDOVER_RELEASE_JERK * dt if speed > HANDOVER_HOLD_SPEED else 0.
+    out = min(max(desired, out - HANDOVER_APPLY_JERK * dt), out + release)
     self.handover = [remaining, desired, out]
     return out
 

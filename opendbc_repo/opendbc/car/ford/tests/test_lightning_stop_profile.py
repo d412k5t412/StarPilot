@@ -2,8 +2,8 @@ import unittest
 
 from opendbc.car import gen_empty_fingerprint
 from opendbc.car.ford.carcontroller import (LIGHTNING_STOP_FINISH, LIGHTNING_STOP_HANDOVER_MAX_DECEL, LIGHTNING_STOP_HANDOVER_SPEED,
-                                           LIGHTNING_STOP_REAPPLY_JERK, LIGHTNING_STOP_TAPER_SPEED, CarController,
-                                           LightningStopProfile)
+                                           LIGHTNING_STOP_REAPPLY_JERK, LIGHTNING_STOP_SETTLE_SPEED, LIGHTNING_STOP_TAPER_SPEED,
+                                           CarController, LightningStopProfile)
 from opendbc.car.ford.interface import CarInterface
 from opendbc.car.ford.values import CAR, DBC
 
@@ -47,15 +47,23 @@ class TestLightningStopProfile(unittest.TestCase):
     dist, _, _ = stop(3.9, gain=.75)
     self.assertLess(dist, 7.)
 
-  def test_braking_only_builds_through_the_regen_handover(self):
+  def test_braking_never_eases_through_the_friction_handover_except_to_the_cap(self):
     for v0 in (3.0, 3.9, 4.5):
       for gain in (.75, 1., 1.3):
-        _, _, trace = stop(v0, gain)
-        handover = [out for v, out in trace if LIGHTNING_STOP_TAPER_SPEED < v <= LIGHTNING_STOP_HANDOVER_SPEED]
-        self.assertTrue(handover)
-        self.assertTrue(all(b <= a + 1e-9 for a, b in zip(handover[:-1], handover[1:], strict=True)))
-        self.assertGreaterEqual(min(handover), -LIGHTNING_STOP_HANDOVER_MAX_DECEL - 1e-9)
-        self.assertLessEqual(handover[0], -LIGHTNING_STOP_FINISH[1][-1] + 1e-9)
+        for ramp in (-1.5, -2.):
+          _, _, trace = stop(v0, gain, ramp)
+          handover = [out for v, out in trace if LIGHTNING_STOP_TAPER_SPEED < v <= LIGHTNING_STOP_SETTLE_SPEED]
+          self.assertTrue(handover)
+          self.assertTrue(all(b <= max(a, -LIGHTNING_STOP_HANDOVER_MAX_DECEL) + 1e-9 for a, b in zip(handover[:-1], handover[1:], strict=True)))
+          self.assertLessEqual(handover[0], -LIGHTNING_STOP_FINISH[1][-1] + 1e-9)
+
+  def test_a_firm_entry_releases_before_the_friction_handover(self):
+    for v0 in (3.9, 4.5):
+      for gain in (.75, 1., 1.3):
+        _, _, trace = stop(v0, gain, cmd_ramp_from=-2.)
+        settled = [out for v, out in trace if LIGHTNING_STOP_TAPER_SPEED < v <= LIGHTNING_STOP_SETTLE_SPEED]
+        self.assertGreaterEqual(settled[0], -LIGHTNING_STOP_HANDOVER_MAX_DECEL - .02)
+        self.assertTrue(all(b <= a + .011 for a, b in zip(settled[:-1], settled[1:], strict=True)))
 
   def test_finish_eases_in_the_last_mph_and_stays_under_the_soft_stop_limit(self):
     for v0 in (3.0, 4.4):
