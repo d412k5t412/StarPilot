@@ -7,6 +7,7 @@ from opendbc.car.lateral import (apply_driver_steer_torque_limits, apply_std_ste
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.subaru import subarucan
 from opendbc.car.subaru.jacobw_angle import MAX_ANGLE as JACOBW_MAX_ANGLE, filter_angle as jacobw_filter_angle, limit_angle as jacobw_limit_angle
+from opendbc.car.subaru.outback_angle import OutbackHandback
 from opendbc.car.subaru.stock_aol import qualified as subaru_aol_qualified
 from opendbc.car.subaru.values import CAR, FROGGER_ANGLE_SIBLINGS, DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
 from opendbc.car.vehicle_model import VehicleModel
@@ -46,6 +47,7 @@ class CarController(CarControllerBase):
     self.angle_driver_override = False
     self.angle_handoff_active = False
     self.VM = VehicleModel(CP) if CP.carFingerprint in GEN2_ANGLE_PORTS else None
+    self.outback_angle = OutbackHandback() if CP.carFingerprint == CAR.SUBARU_OUTBACK_2023 else None
 
     from opendbc.car.subaru.sng import StopAndGo
     self.sng_owner = StopAndGo()
@@ -246,7 +248,12 @@ class CarController(CarControllerBase):
                                                      CS.out.vEgoRaw, CS.out.steeringAngleDeg, angle_active,
                                                      self.p.LEGACY_2025_ANGLE_LIMITS)
         elif self.CP.carFingerprint in (CAR.SUBARU_ASCENT_2023, CAR.SUBARU_OUTBACK_2023):
-          apply_angle = apply_std_steer_angle_limits(actuators.steeringAngleDeg, self.apply_angle_last,
+          fixed_target = actuators.steeringAngleDeg
+          if self.outback_angle is not None:
+            # Gentle hand-back after an override; the fixed panda limits below still apply last.
+            fixed_target = self.outback_angle.update(fixed_target, self.apply_angle_last, CS.out.vEgoRaw,
+                                                    angle_active, self.angle_was_active)
+          apply_angle = apply_std_steer_angle_limits(fixed_target, self.apply_angle_last,
                                                      CS.out.vEgoRaw, CS.out.steeringAngleDeg, angle_active,
                                                      self.p.FIXED_ANGLE_LIMITS)
         elif self.CP.carFingerprint in (CAR.SUBARU_CROSSTREK_2025, CAR.SUBARU_IMPREZA_2025):
