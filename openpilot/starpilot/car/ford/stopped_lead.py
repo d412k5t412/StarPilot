@@ -35,6 +35,14 @@ HANDOVER_MAX_DECEL = 1.3
 HANDOVER_APPLY_JERK = 1.
 HANDOVER_RELEASE_JERK = 1.5
 HANDOVER_EMERGENCY = -2.
+# Even with a flat request the blend dips at ~1.2 m/s: 0.25 m/s^2 with the band at -0.7 or gentler, 0.45 at -0.7..-1.2 (68 stops)
+HANDOVER_BAND_DECEL = .7
+APPROACH_SPEED = 12.
+APPROACH_MAX_DECEL = 2.2
+APPROACH_EMERGENCY = -2.5
+APPROACH_ENGAGE_MARGIN = .2
+APPROACH_MAX_GAP = 60.
+APPROACH_ROOM_FILTER = .1
 ESCAPE_RELEASE_CONFIRM_NS = 1_100_000_000
 ESCAPE_RADAR_DEPARTURE_MPS = .8
 
@@ -51,6 +59,68 @@ def owner_for(cp, stop_distance):
   except (AttributeError, TypeError, ValueError):
     pass
   return None
+
+
+def _ramp_width(peak, band):
+  return max(peak - band, 0.) * peak / HANDOVER_RELEASE_JERK
+
+
+def _profile(speed, peak, band):
+  width = _ramp_width(peak, band)
+  if speed <= HANDOVER_HOLD_SPEED or width <= 0.:
+    return band
+  return min(band + (peak - band) * (speed - HANDOVER_HOLD_SPEED) / width, peak)
+
+
+def _stop_distance(speed, peak, band):
+  if speed <= HANDOVER_HOLD_SPEED:
+    return speed ** 2 / (2 * band)
+  distance = HANDOVER_HOLD_SPEED ** 2 / (2 * band)
+  width = _ramp_width(peak, band)
+  top = min(speed, HANDOVER_HOLD_SPEED + width)
+  if width > 0.:
+    k = (peak - band) / width
+    distance += ((top - HANDOVER_HOLD_SPEED) / k +
+                 (k * HANDOVER_HOLD_SPEED - band) / k ** 2 * math.log((band + k * (top - HANDOVER_HOLD_SPEED)) / band))
+  return distance + (speed ** 2 - top ** 2) / (2 * peak)
+
+
+def _stop_time(speed, peak, band):
+  if speed <= HANDOVER_HOLD_SPEED:
+    return speed / band
+  time = HANDOVER_HOLD_SPEED / band
+  width = _ramp_width(peak, band)
+  top = min(speed, HANDOVER_HOLD_SPEED + width)
+  if width > 0.:
+    k = (peak - band) / width
+    time += math.log((band + k * (top - HANDOVER_HOLD_SPEED)) / band) / k
+  return time + (speed - top) / peak
+
+
+def _bisect(fits, lo, hi):
+  for _ in range(24):
+    mid = (lo + hi) / 2
+    lo, hi = (lo, mid) if fits(mid) else (mid, hi)
+  return hi
+
+
+def approach_decel(speed, room, closing=0.):
+  if room <= 0.:
+    return math.inf
+  constant = (speed ** 2 / 2 + closing * speed) / room
+  if constant <= HANDOVER_BAND_DECEL:
+    return constant
+
+  def fits(peak, band):
+    return _stop_distance(speed, peak, band) + closing * _stop_time(speed, peak, band) <= room
+
+  if fits(APPROACH_MAX_DECEL, HANDOVER_BAND_DECEL):
+    peak = _bisect(lambda p: fits(p, HANDOVER_BAND_DECEL), HANDOVER_BAND_DECEL, APPROACH_MAX_DECEL)
+    return _profile(speed, peak, HANDOVER_BAND_DECEL)
+  if fits(APPROACH_MAX_DECEL, HANDOVER_MAX_DECEL):
+    band = _bisect(lambda b: fits(APPROACH_MAX_DECEL, b), HANDOVER_BAND_DECEL, HANDOVER_MAX_DECEL)
+    return _profile(speed, APPROACH_MAX_DECEL, band)
+  return math.inf
 
 
 class RollingStoppedLead:
@@ -161,31 +231,52 @@ class StandstillStoppedLead(RollingStoppedLead):
     self.handover_ns = now_ns
     if not 0. < dt <= .15:
       self.handover = None
-    gaps = [float(lead.dRel) for lead in leads if self.hold(lead)]
-    if speed <= MAX_EGO_SPEED or target >= 0. or target < HANDOVER_EMERGENCY or not gaps:
+    present = [lead for lead in leads if lead.present]
+    lead = min(present, key=lambda candidate: float(candidate.dRel)) if present else None
+    banded = speed <= HANDOVER_SPEED
+    if (speed <= MAX_EGO_SPEED or speed > APPROACH_SPEED or target >= 0. or
+        target < (HANDOVER_EMERGENCY if banded else APPROACH_EMERGENCY) or
+        lead is None or not self.stopped(lead) or float(lead.dRel) > APPROACH_MAX_GAP):
       self.handover = None
       return None
+    gap = float(lead.dRel)
+    limit = HANDOVER_MAX_DECEL if banded else APPROACH_MAX_DECEL
+    room = gap - HANDOVER_GAP
+    if speed ** 2 / (2 * max(gap - HANDOVER_MIN_GAP, .1)) > limit:
+      self.handover = None
+      return None
+    # stopped leads read -0.2..-0.6 m/s on radar; dRel closes faster than vEgo alone
+    closing = max(-float(lead.vLead), 0.)
     if self.handover is None:
-      room = min(gaps) - HANDOVER_GAP
-      need = speed ** 2 / (2 * room) if room > 0. else math.inf
-      if speed > HANDOVER_SPEED or need > HANDOVER_MAX_DECEL or need < HANDOVER_ENGAGE_DECEL and target > HANDOVER_ENGAGE_TARGET:
+      want = approach_decel(speed, room, closing)
+      if want > limit or (want < HANDOVER_ENGAGE_DECEL and target > HANDOVER_ENGAGE_TARGET or
+                          gap > self.stop_distance + HOLD_MARGIN if banded else abs(target + want) > APPROACH_ENGAGE_MARGIN):
         return None
-      self.handover = [room, -max(need, HANDOVER_MIN_DECEL), target]
+      self.handover = [room, -max(want, HANDOVER_MIN_DECEL), target, closing]
       return target
-    remaining, desired, out = self.handover
-    if speed ** 2 / (2 * max(min(gaps) - HANDOVER_MIN_GAP, .1)) > HANDOVER_MAX_DECEL:
+    remaining, desired, out, filtered = self.handover
+    remaining -= (speed - min(float(lead.vLead), MAX_LEAD_SPEED)) * dt
+    remaining += APPROACH_ROOM_FILTER * (room - remaining)
+    filtered += APPROACH_ROOM_FILTER * (closing - filtered)
+    want = approach_decel(speed, max(remaining, .3), filtered)
+    if banded:
+      want = min(want, limit)
+    elif want > limit:
       self.handover = None
       return None
-    remaining -= speed * dt
-    desired = min(desired, -min(speed ** 2 / (2 * max(remaining, .3)), HANDOVER_MAX_DECEL))
+    desired = -max(want, HANDOVER_MIN_DECEL) if speed > HANDOVER_HOLD_SPEED else min(desired, -want)
     release = HANDOVER_RELEASE_JERK * dt if speed > HANDOVER_HOLD_SPEED else 0.
     out = min(max(desired, out - HANDOVER_APPLY_JERK * dt), out + release)
-    self.handover = [remaining, desired, out]
+    self.handover = [remaining, desired, out, filtered]
     return out
 
-  def hold(self, lead):
+  def stopped(self, lead, max_speed=MAX_LEAD_SPEED):
     return bool(lead.present and (lead.radar or lead.modelProb >= MIN_MODEL_PROB) and abs(lead.yRel) <= MAX_LATERAL_OFFSET and
-                max(float(lead.vLead), 0.) <= (HOLD_RELEASE_LEAD_SPEED if self.holding else MAX_LEAD_SPEED) and lead.dRel <= self.stop_distance + HOLD_MARGIN)
+                max(float(lead.vLead), 0.) <= max_speed)
+
+  def hold(self, lead):
+    return (self.stopped(lead, HOLD_RELEASE_LEAD_SPEED if self.holding else MAX_LEAD_SPEED) and
+            lead.dRel <= self.stop_distance + HOLD_MARGIN)
 
 
 class EscapeStoppedLeadRelease(RollingStoppedLead):
